@@ -1,3 +1,4 @@
+import os
 #
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
@@ -981,7 +982,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     (
                         envs_vllm.VLLM_BATCH_INVARIANT
                         or (
-                            get_current_hardware_profile().supports(HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT)
+                            (
+                                get_current_hardware_profile().supports(HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT)
+                                or os.environ.get("VLLM_ASCEND_FORCE_PHASE_SPLIT") == "1"
+                            )
                             and attn_metadata.attn_state == AscendAttentionState.ChunkedPrefill
                         )
                     )
@@ -991,6 +995,34 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     return self._forward_fia_chunked_prefill_split(
                         query, key, value, key, passed_value, block_size, block_table, attn_metadata, output
                     )
+                if (
+                    os.environ.get("VLLM_ASCEND_FAST_PREFILL_FA") == "1"
+                    and block_table is None
+                    and attn_metadata.attn_state == AscendAttentionState.PrefillNoCache
+                    and len(attn_metadata.actual_seq_lengths_q) == 1
+                    and num_tokens >= 20000
+                ):
+                    mask_u8 = getattr(self, "_fa_bnsd_mask_u8", None)
+                    if mask_u8 is None or mask_u8.device != query.device:
+                        mask_u8 = torch.triu(
+                            torch.ones(2048, 2048, dtype=torch.uint8, device=query.device), diagonal=1
+                        )
+                        self._fa_bnsd_mask_u8 = mask_u8
+                    qb = query.transpose(0, 1).unsqueeze(0).contiguous()
+                    kb = key.transpose(0, 1).unsqueeze(0).contiguous()
+                    vb = value.transpose(0, 1).unsqueeze(0).contiguous()
+                    fa_out = torch_npu.npu_fusion_attention(
+                        qb,
+                        kb,
+                        vb,
+                        head_num=self.num_heads,
+                        input_layout="BNSD",
+                        scale=self.scale,
+                        sparse_mode=2,
+                        atten_mask=mask_u8,
+                    )[0]
+                    output[:num_tokens] = fa_out.squeeze(0).transpose(0, 1).contiguous()
+                    return output
                 attn_output, _ = DeviceOperator.npu_fused_infer_attention_score(
                     query=query,
                     key=key,

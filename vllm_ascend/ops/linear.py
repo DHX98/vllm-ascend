@@ -20,7 +20,9 @@ AscendMergedColumnParallelLinear, AscendMergedColumnParallelLinear,
 AscendRowParallelLinear and AscendColumnParallelLinear.
 """
 
+import os
 import torch
+import torch_npu
 import torch.nn as nn
 from torch.nn.parameter import Parameter
 from vllm.config import get_current_vllm_config
@@ -104,8 +106,38 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
     weight_switch_output_gather_specs = (WeightSwitchGatherSpec("weight"),)
     supports_weight_switch = True
 
+    def _should_dynamic_w8a8(self, layer: torch.nn.Module) -> bool:
+        mode = os.environ.get("VLLM_ASCEND_DYNAMIC_W8A8_MODE", "").strip().lower()
+        if not mode or mode == "0":
+            return False
+        w = getattr(layer, "weight", None)
+        if w is None or w.ndim != 2 or w.dtype != torch.bfloat16:
+            return False
+        prefix = getattr(layer, "prefix", "") or ""
+        if any(x in prefix for x in ("lm_head", "embed", "conv1d", "norm")):
+            return False
+        if mode == "down_proj":
+            return prefix.endswith("down_proj")
+        if mode == "all_large":
+            return (
+                w.shape[0] >= 1024
+                and w.shape[1] >= 1024
+                and w.shape[0] % 16 == 0
+                and w.shape[1] % 16 == 0
+            )
+        return False
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
+        if self._should_dynamic_w8a8(layer):
+            w_fp32 = layer.weight.data.to(torch.float32)
+            w_scale = w_fp32.abs().amax(dim=1).clamp(min=1e-6) / 127.0
+            w_int8 = torch.round(w_fp32 / w_scale.unsqueeze(1)).clamp(-127, 127).to(torch.int8)
+            w_int8_nz = maybe_trans_nz(w_int8.transpose(0, 1).contiguous())
+            layer.weight = torch.nn.Parameter(w_int8_nz, requires_grad=False)
+            layer._dyn_w8a8_scale = w_scale.to(torch.bfloat16).contiguous()
+            layer._use_dyn_w8a8 = True
+            return
         keep_nd_weight = _should_keep_nd_for_compatibility_weight(layer.weight.data)
         skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
         # must use fp32 to avoid accuracy degradation in dsv4.
@@ -136,6 +168,18 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if getattr(layer, "_use_dyn_w8a8", False):
+            x_2d = x.reshape(-1, x.shape[-1])
+            qx, pscale = torch_npu.npu_dynamic_quant(x_2d, dst_type=torch.int8)
+            out = torch_npu.npu_quant_matmul(
+                qx,
+                layer.weight,
+                layer._dyn_w8a8_scale,
+                pertoken_scale=pscale,
+                bias=bias,
+                output_dtype=x.dtype,
+            )
+            return out.reshape(*x.shape[:-1], out.shape[-1]) if x.ndim != 2 else out
         return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
 
 
