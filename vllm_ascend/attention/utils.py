@@ -313,7 +313,10 @@ def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: FullAt
         and impl.sliding_window is None
         and getattr(vllm_config.model_config, "runner_type", None) != "pooling"
         and spec.page_size_bytes == spec.real_page_size_bytes
-        and using_paged_attention(None, vllm_config, spec.head_size)
+        and (
+            using_paged_attention(None, vllm_config, spec.head_size)
+            or getattr(impl, "use_bnsd_kv_cache", False)
+        )
     )
 
 
