@@ -1653,6 +1653,156 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 - Worker `-w` consumes subsequent command-line arguments. All `dscli start` options (e.g., `--timeout`) must be placed before `-w`.
 
+## Scenario 4: MFlashKV Backend
+
+The `mflashkv` backend provides a zero-DRAM, single-node NVMe-to-HBM prefix cache on **950DT&950PR products**.
+It delegates NVMe submission and UB-UDMA transfer to the optional external `mflashkv_ascend` package and the upstream `MiniMax-AI/MFlashKV` URMA kernel target (`mflashkv_target.ko`).
+
+### Constraints and Hardware Requirements
+
+- **Hardware**: Single-node **950DT&950PR products** with dedicated non-OS, non-LVM NVMe drives.
+- **Host memory**: Uses `0 GiB` of host DRAM KV cache pool, a fixed `1 MiB` coherent DMA ring per NVMe queue (`96 MiB` for 96 queues), and a `76 MiB` POSIX shared memory index.
+- **Scope**: Whole-block transfer only (`use_layerwise=false`, `load_async=true`). Sleep/wakeup (`unregister_kv_caches`) and host-memory pool transfers are not supported.
+- **Privileged host setup**: Loading `mflashkv_target.ko` unbinds the native Linux `nvme` driver from the selected PCIe NVMe device. Never bind an OS disk or LVM member.
+
+### Step 1: Build and Load the Upstream Target Driver
+
+Build the URMA target driver and `target_ctl` from `MiniMax-AI/MFlashKV` (with PR-0a and PR-0b) on the host using `make TRANSPORT=urma`.
+Run `urma_admin show` on the host to verify the active socket-local UB HCA names (for example, `udmac1d1e3` / `udmac0d1e3` or `udmac1d1e5` / `udmac0d1e3`; plane numbering varies by board).
+Then bind one dedicated NVMe drive with NVMe WRR 16:1 arbitration:
+
+```bash
+# Build URMA target module and target_ctl on host
+cd target && make TRANSPORT=urma -j$(nproc)
+
+# Unbind only a verified empty, non-LVM NVMe PCIe device (<PCI_BDF>)
+echo "<PCI_BDF>" | sudo tee /sys/bus/pci/drivers/nvme/unbind
+
+sudo insmod mflashkv_target.ko \
+  bdfs="<PCI_BDF>" \
+  serials="<NVME_SERIAL>" \
+  hca="<HOST_HCA_SOCKET1>" \
+  urma_eid="<CPU_EID_SOCKET1>" \
+  queue_count=96 \
+  arbitration="wrr" \
+  wrr_high_weight=16 \
+  wrr_medium_weight=1 \
+  wrr_low_weight=1 \
+  wrr_burst=7
+```
+
+Export per-QID URMA endpoint descriptors matching each socket's host UB HCA (`QID 1..48` for physical ranks 0–3, `QID 49..96` for physical ranks 4–7):
+
+```bash
+mkdir -p /var/run/mflashkv/endpoints
+for qid in $(seq 1 48); do
+  sudo ./target_ctl prepare-urma 0 "$qid" "/var/run/mflashkv/endpoints/ep_q$(printf '%03d' "$qid").bin" \
+    "<CPU_EID_SOCKET1>" "<HOST_HCA_SOCKET1>"
+done
+for qid in $(seq 49 96); do
+  sudo ./target_ctl prepare-urma 0 "$qid" "/var/run/mflashkv/endpoints/ep_q$(printf '%03d' "$qid").bin" \
+    "<CPU_EID_SOCKET0>" "<HOST_HCA_SOCKET0>"
+done
+```
+
+### Step 2: Install `mflashkv_ascend` and Write `mflashkv.json`
+
+Install the optional Python extension from `MiniMax-AI/MFlashKV` (`python/mflashkv_ascend`) into the vLLM runtime environment:
+
+```bash
+pip install --no-build-isolation --no-deps ./python/mflashkv_ascend
+```
+
+Create a six-field configuration file (`/etc/vllm/mflashkv.json`). Unknown fields fail fast at startup.
+For read-heavy prefix-cache serving on a single NVMe drive, `read_links_per_rank: 10` and `write_links_per_rank: 2` keep the same 96-queue (`96 MiB`) footprint as `8/4` while increasing Case A throughput by `+13.2%` and reducing Zipf P99 ITL by `91.1%` on Ascend 950DT:
+
+```json
+{
+  "endpoint_dir": "/var/run/mflashkv/endpoints",
+  "hca_topology": [
+    {
+      "rank_start": 0,
+      "rank_end": 3,
+      "cpu_device": "<HOST_HCA_SOCKET1>",
+      "eid_pattern": "<NPU_EID_PREFIX_SOCKET1>"
+    },
+    {
+      "rank_start": 4,
+      "rank_end": 7,
+      "cpu_device": "<HOST_HCA_SOCKET0>",
+      "eid_pattern": "<NPU_EID_PREFIX_SOCKET0>"
+    }
+  ],
+  "shm_name": "/mflashkv_meta",
+  "max_blocks": 850000000,
+  "read_links_per_rank": 10,
+  "write_links_per_rank": 2
+}
+```
+
+### Step 3: Start vLLM with `AscendStoreConnector`
+
+Pass `mflashkv_config_file` (or inline `mflashkv_config`) inside `--kv-transfer-config`. No extra environment variable is required:
+
+```bash
+vllm serve /models/MiniMax-M3-MXFP8 \
+  --tensor-parallel-size 4 \
+  --data-parallel-size 2 \
+  --enable-expert-parallel \
+  --max-model-len 133120 \
+  --kv-transfer-config '{
+    "kv_connector": "AscendStoreConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "backend": "mflashkv",
+      "use_layerwise": false,
+      "load_async": true,
+      "lookup_rpc_port": "1",
+      "mflashkv_config_file": "/etc/vllm/mflashkv.json"
+    }
+  }'
+```
+
+### Step 4: Client Restart Queue Reset and Safe Teardown
+
+Before restarting a stopped `vllm serve` process, reset each NVMe queue pair so SQ/CQ phase bits start clean. With `target_ctl` PR-0a, pass `--reset` to recreate queues without unloading `mflashkv_target.ko`:
+
+```bash
+for qid in $(seq 1 48); do
+  sudo ./target_ctl prepare-urma --reset 0 "$qid" "/var/run/mflashkv/endpoints/ep_q$(printf '%03d' "$qid").bin" \
+    "<CPU_EID_SOCKET1>" "<HOST_HCA_SOCKET1>"
+done
+for qid in $(seq 49 96); do
+  sudo ./target_ctl prepare-urma --reset 0 "$qid" "/var/run/mflashkv/endpoints/ep_q$(printf '%03d' "$qid").bin" \
+    "<CPU_EID_SOCKET0>" "<HOST_HCA_SOCKET0>"
+done
+```
+
+To release the NVMe device back to the Linux kernel driver after stopping vLLM:
+
+```bash
+sudo ./target_ctl stop 0
+sudo rmmod mflashkv_target
+echo "<PCI_BDF>" | sudo tee /sys/bus/pci/drivers/nvme/bind
+```
+
+### Backend Selection Matrix (950DT&950PR Products)
+
+Same-host measurements on Ascend 950DT (8-card, `MiniMax-M3-MXFP8`, `TP=4`, `DP=2`, `EP=8`, 128K input / 1K output, `conc=16`, single PCIe Gen4 x4 NVMe `16 GT/s x4`):
+
+| Dimension | No KV Pool (HBM-only) | Memcache (`512 GiB` DRAM + `80 GiB` UBSIO + 1-SSD) | MFlashKV (`10R/2W`, 0-DRAM + 1-SSD) |
+| :--- | :--- | :--- | :--- |
+| Host DRAM KV pool | `0 GiB` | `592 GiB` | `0 GiB` (`96 MiB` DMA ring + `76 MiB` SHM) |
+| Multi-node sharing | No | Yes | No (single-node only) |
+| Kernel module required | No | No | Yes (`mflashkv_target.ko`, exclusive NVMe) |
+| Cold write (`0%` reuse, 16 reqs) | **`148.54 tok/s`** (`43.63 s` P50 TTFT) | `143.63 tok/s` (`-3.3%`, DRAM write-back) | `105.88 tok/s` (`-28.7%`, direct SSD write) |
+| Working set `<` DRAM (`274.3 GiB`) | `161.37 tok/s` (`28.81 s` P50 TTFT) | **`440.90 tok/s`** (`2.89 s` P50 TTFT) | `402.76 tok/s` (`-8.7%`, `9.78 s` P50 TTFT, `35.12 ms` P99 ITL) |
+| Working set `>` DRAM (`731.8 GiB`) | `164.20 tok/s` (`96.39 s` P99 TTFT) | `373.18 tok/s` (`41.27 s` P99 TTFT, `384.99 ms` P99 ITL) | **`484.91 tok/s`** (`+29.9%`, `29.54 s` P99 TTFT, `38.34 ms` P99 ITL) |
+| Skewed Zipf (`alpha=1.1`, 64 reqs) | `245.85 tok/s` (`1,007.43 ms` P99 ITL) | `512.69 tok/s` (`2.51 s` P50 TTFT, `309.62 ms` P99 ITL) | **`529.90 tok/s`** (`+3.4%`, `3.04 s` P50 TTFT, `33.14 ms` P99 ITL) |
+| Recommended workload | Zero-reuse or short-context prompts | Latency-critical hot working sets fitting in host DRAM | TB-scale long-context prefix reuse on DRAM-constrained hosts |
+
+On PCIe Gen5 x4 NVMe (`32 GT/s x4`), single-SSD MFlashKV Case A reaches `502.43 tok/s` (`3.15 s` P50 TTFT, `14.75 s` P99 TTFT) vs `409.30 tok/s` for Memcache.
+
 ## Reference
 
 ### kv-transfer-config Common Parameters {: #kv-transfer-config-common-parameters }
@@ -1662,7 +1812,9 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` rolls back and recomputes (does not yet support hybrid attention models like DeepSeek-V4, Qwen 3.5), `fail` terminates the request. When using MultiConnector, configure on the top-level `kv-transfer-config`. |
 | `lookup_rpc_port` | str | No default | Yes | Distinct service identifier (e.g., "0", "1") | Local IPC identifier between pooling scheduler and worker processes. DP replicas within a service are isolated automatically; independently launched services sharing the RPC base directory need unique values. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
-| `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
+| `backend` | str | mooncake | No | mooncake / memcache / yuanrong / mflashkv | KV Pool storage backend. |
+| `mflashkv_config_file` | str | Unset | Required for `backend=mflashkv` (unless inline `mflashkv_config` is set) | Path to JSON file | Six-field JSON configuration file for `MFlashKVBackend` on 950DT&950PR products. |
+| `mflashkv_config` | dict | Unset | Alternative to `mflashkv_config_file` | Six-field JSON object | Inline configuration dict for `MFlashKVBackend`. |
 | `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks on a consumer. Prefill writes are skipped until Decode saving starts, when missing Prefill ancestors can be filled. Supports blockwise and layerwise transfer. |
 | `enable_lookup` | bool | true on `kv_producer` and `kv_both`; false on `kv_consumer` | No | true / false | Whether this node queries KV Pool for reusable KV. |
 | `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Decode saving requires `save_decode_cache=true`. |
